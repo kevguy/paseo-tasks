@@ -57,6 +57,7 @@ The helper allows this machine's archive and the local shared project folder. Pr
 - Harness history is linked only by one explicit run ID in the selected handoff. Repository, branch and sync are historical startup values. A missing/ambiguous link stays unknown; it never borrows another session by recency.
 - Disconnected or failed reads demote cached status. Copy and evidence preview are disabled until a fresh connected detail is read. No task records are persisted by the plugin.
 - Evidence previews show the exact path, observation time and SHA-256 of the bytes read. A hash establishes content identity, not approval or the correctness of the artifact's claims.
+- The host may record a version 1 `task_evidence` receipt on the exact run's session-end ledger event when `SESSION_END_TASK_ID` explicitly identifies the task and the required file checks succeed. Without that receipt, readable links show presence only. `ready` requires the task, run, record revision, repository, evidence profile, required file roles and current file bytes to match the receipt. It verifies identity and bytes, not evidence correctness, completed review or the current repository state.
 
 ## Development
 

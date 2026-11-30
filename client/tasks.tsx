@@ -5,7 +5,7 @@ import { copyText } from "@getpaseo/plugin/client/react-native";
 import { onlineManager, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { artifactRpc, detailRpc, listRpc, type TaskDetail, type TaskRow } from "../shared/tasks";
+import { artifactRpc, detailRpc, emptyEvidenceMessage, listRpc, readinessViewState, type TaskDetail, type TaskRow } from "../shared/tasks";
 
 type Filter = "active" | "in_progress" | "open" | "blocked" | "closed" | "all";
 type Selection = { hostId: string; id: string };
@@ -241,6 +241,23 @@ export function TasksScreen(props: PluginScreenProps) {
           <Text selectable style={textStyle}>{detailValue.acceptance || "No acceptance criteria recorded."}</Text>
         </Section>
 
+        <Section title="Evidence checks" colors={colors}>
+          <Text accessibilityRole="alert" style={{ color: detailUncertain || detailValue.readiness.state !== "ready" ? "#c79232" : colors.foreground, fontWeight: "700" }}>Evidence: {readinessViewState(detailValue.readiness.state, detailUncertain)}</Text>
+          <Text style={mutedStyle}>{detailValue.readiness.checkedAt ? `Checked ${displayTime(detailValue.readiness.checkedAt)}` : "Not checked"} · Run {detailValue.run?.id ?? "unknown"} · Record SHA-256 {detailValue.source.revision ?? "unknown"}</Text>
+          {detailValue.readiness.checks.map(check => <View key={check.id} style={{ gap: 4, paddingVertical: 5 }}>
+            <Text style={textStyle}>{displayStatus(check.id)}: {displayStatus(check.status)}</Text>
+            <Text style={mutedStyle}>{check.detail}</Text>
+            {check.referenceIds.map(id => {
+              const reference = detailValue.references.find(item => item.id === id);
+              if (!reference) return null;
+              const disabled = !detailCanAct || !artifactIdPattern.test(id);
+              return <Pressable key={id} accessibilityRole="button" accessibilityLabel={`Preview evidence ${reference.label}`} accessibilityState={{ disabled }} disabled={disabled} onPress={() => setReferenceSelection({ taskId: selectedId, id })} style={{ ...buttonStyle, opacity: disabled ? 0.45 : 1 }}><Text style={textStyle}>{reference.label}</Text></Pressable>;
+            })}
+          </View>)}
+          {detailValue.requiredEvidence.map(item => <Text key={item.role} style={mutedStyle}>Required {item.role}: {displayStatus(item.status)} · SHA-256 {item.sha256}</Text>)}
+          <Text style={mutedStyle}>{detailValue.readiness.state === "ready" ? "Required file identity and bytes match the exact closeout receipt. This does not prove evidence correctness, completed review or current repository state." : "Readable links alone show presence. Required evidence remains unverified until an exact closeout receipt matches."} This view does not approve completion or resume.</Text>
+        </Section>
+
         <Section title="Dependencies" colors={colors}>
           {detailValue.dependencies.length ? detailValue.dependencies.map((dependency, index) => <View key={`${dependency.id}-${index}`} style={{ gap: 3, paddingVertical: 6, borderBottomWidth: index === detailValue.dependencies.length - 1 ? 0 : 1, borderBottomColor: colors.border }}>
             <Text style={textStyle}>{dependency.title || dependency.id}</Text>
@@ -261,8 +278,9 @@ export function TasksScreen(props: PluginScreenProps) {
             {detailValue.run.project && <Text style={mutedStyle}>Repository: {detailValue.run.project}</Text>}
             {detailValue.run.branch && <Text style={mutedStyle}>Branch: {detailValue.run.branch}</Text>}
             {detailValue.run.syncStatus && <Text style={mutedStyle}>Sync recorded: {detailValue.run.syncStatus}</Text>}
+            <Text style={mutedStyle}>Startup outcome: {detailValue.run.outcome ?? "unknown"} · Context trust: {detailValue.run.contextTrusted === true ? "recorded trusted" : detailValue.run.contextTrusted === false ? "recorded untrusted" : "unknown"}</Text>
             <Text style={mutedStyle}>This is what was recorded then; it does not confirm the repository or sync state now.</Text>
-          </> : detailValue.run ? <Text style={mutedStyle}>Run {detailValue.run.id} was not available in the recorded session history.</Text> : <Text style={mutedStyle}>No session handoff is linked to this task.</Text>}
+          </> : detailValue.run ? <Text style={mutedStyle}>Run {detailValue.run.id} was not available in the recorded session history.</Text> : <Text style={mutedStyle}>{emptyEvidenceMessage(detailValue.readiness, "run", "No session handoff is linked to this task.")}</Text>}
         </Section>
 
         <Section title="Continue this task" colors={colors}>
@@ -281,7 +299,7 @@ export function TasksScreen(props: PluginScreenProps) {
               <Text style={textStyle}>{reference.label}</Text>
               {!validReference ? <Text style={mutedStyle}>Preview unavailable for this reference.</Text> : null}
             </Pressable>;
-          }) : <Text style={mutedStyle}>No file references are recorded for this task.</Text>}
+          }) : <Text style={mutedStyle}>{emptyEvidenceMessage(detailValue.readiness, "artifacts", "No file references are recorded for this task.")}</Text>}
           {selectedReference && <View style={{ gap: 8, paddingTop: 8 }}>
             <Text style={{ ...textStyle, fontWeight: "600" }}>{selectedReference.label}</Text>
             {artifact.isPending && <Text style={mutedStyle}>Reading the selected file preview…</Text>}
