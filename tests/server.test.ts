@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdir, writeFile, symlink, rm } from "node:fs/promises";
-import { resolve, join } from "node:path";
+import { resolve, join, win32 } from "node:path";
 import { getList, getDetail, getArtifact } from "../server/store";
-import { handoff, guards, hash, records } from "../server/reader";
+import { authority, handoff, guards, hash, records, runnerEnvironment } from "../server/reader";
 import { denied, insideWindows, references, recordedRun, readBounded, safePath } from "../server/files";
 import { configSchema } from "../server/config";
 import { detailSchema, emptyEvidenceMessage, readinessViewState } from "../shared/tasks";
@@ -13,7 +14,51 @@ const task = { id: "test-1", title: "Example", status: "in_progress", priority: 
 const runId = "hr-20261120T163638Z-9ca230ad7881";
 const opts = (raw: unknown = task) => ({ config, run: async (args: string[]) => args[0] === "where" ? { database_path: "/private/beads.db" } : [raw] });
 test("configuration requires fixed absolute wrapper and rejects extra settings", () => { assert.equal(configSchema.parse(config).wrapper, config.wrapper); assert.throws(() => configSchema.parse({ ...config, wrapper: "/bin/sh" })); assert.throws(() => configSchema.parse({ ...config, launch: "run" })); });
+test("configuration accepts a Windows helper path and still rejects a different executable", () => {
+ const windows={...config,wrapper:"C:\\Users\\Operator\\Projects\\Obsidian-Vault\\claude_workspace\\tools\\claude-tools",vaultRoot:"C:\\Users\\Operator\\Projects\\Obsidian-Vault",ledgerPath:"C:\\Users\\Operator\\ledger.jsonl",artifactRoots:["C:\\Users\\Operator\\archives"],pathDirectories:[]};
+ assert.equal(configSchema.parse(windows).wrapper,windows.wrapper);
+ assert.throws(()=>configSchema.parse({...windows,wrapper:"C:\\Windows\\System32\\cmd.exe"}));
+});
+test("Python setup filters Beads overrides and emits a config accepted on this platform", async () => {
+ const home=join(root,"configure-home");await mkdir(home,{recursive:true});
+ const script=String.raw`import json, os, runpy, subprocess, sys
+from pathlib import Path
+from types import SimpleNamespace
+home = Path(sys.argv[1])
+Path.home = classmethod(lambda cls: home)
+vault = home / "Projects/Obsidian-Vault"
+beads = vault / "claude_workspace/machines/test-host/beads"
+beads.mkdir(parents=True, exist_ok=True)
+(beads / "beads.db").write_bytes(b"fixture")
+def fake_run(args, **kwargs):
+    env = kwargs["env"]
+    assert "BEADS_DIR" not in env and "BD_STORE" not in env
+    assert env.get("KEEP") == "present"
+    return SimpleNamespace(stdout=json.dumps({"path": str(beads), "database_path": str(beads / "beads.db")}))
+subprocess.run = fake_run
+runpy.run_path(sys.argv[2], run_name="__main__")
+print(json.dumps(json.loads((home / ".paseo-tasks/config.json").read_text())))`;
+ try {
+  const python=process.platform==="win32"?"python":"python3";
+  const result=spawnSync(python,["-c",script,home,resolve("examples/configure.py")],{encoding:"utf8",env:{...process.env,BEADS_DIR:"wrong",BD_STORE:"wrong",KEEP:"present"}});
+  assert.equal(result.status,0,result.stderr || result.stdout);
+  const generated=JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1) ?? "");
+  assert.equal(configSchema.parse(generated).wrapper,generated.wrapper);
+ } finally {await rm(home,{recursive:true,force:true});}
+});
 test("read commands always carry all three write guards", () => { assert.deepEqual(guards, ["--json", "--readonly", "--no-auto-import", "--no-auto-flush"]); });
+test("Beads authority accepts a Windows drive path", async () => {
+ assert.equal(await authority(async () => ({database_path:"C:\\safe\\.beads\\beads.db"})), "C:\\safe\\.beads\\beads.db");
+});
+test("runner environment clears Beads overrides and uses platform PATH rules",()=>{
+ const inherited={BEADS_DIR:"wrong",BD_STORE:"wrong",Path:"C:\\Windows\\System32",OTHER:"keep"};
+ const windows=runnerEnvironment({...config,pathDirectories:["C:\\tools"]},inherited,"win32");
+ assert.equal(windows.BEADS_DIR,undefined);assert.equal(windows.BD_STORE,undefined);
+ assert.equal(windows.OTHER,"keep");assert.equal(windows.GIT_OPTIONAL_LOCKS,"0");
+ assert.equal(windows.PATH,"C:\\tools;C:\\Windows\\System32");
+ const unix=runnerEnvironment(config,{BEADS_DIR:"wrong",PATH:"/usr/custom",OTHER:"keep"},"darwin");
+ assert.equal(unix.BEADS_DIR,undefined);assert.equal(unix.OTHER,"keep");assert.ok(unix.PATH?.endsWith(":/usr/custom"));
+});
 test("list is bounded, filters with fixed arguments and fingerprints the observed records", async () => {
  const calls: string[][] = []; const raw = Array.from({length:201}, (_, i) => ({...task, id:`test-${i}`}));
  const result = await getList("in_progress", "Operator", { config, run: async args => { calls.push(args); return args[0] === "where" ? { database_path:"/private/beads.db" } : raw; } });
@@ -123,6 +168,13 @@ test("run linkage skips malformed ledger rows after a matching session-start",as
  await writeFile(config.ledgerPath,[start,"null","[]","42",JSON.stringify("scalar"),"{malformed"].join("\n")+"\n");
  try {assert.deepEqual(await recordedRun(config,runId),{id:runId,found:true,project:"/work/repo",branch:"main",syncStatus:"updated",timestamp:"2026-11-20",contextTrusted:null,outcome:null});} finally{await rm(config.ledgerPath);}
 });
+test("run linkage rejects a symlink ledger without exposing its target",async()=>{
+ await mkdir(root,{recursive:true});
+ const outside=join(root,"other-ledger.jsonl");
+ await writeFile(outside,JSON.stringify({event:"session-start",harness_run_id:runId,project_dir:"/wrong/repo"})+"\n");
+ await rm(config.ledgerPath,{force:true});await symlink(outside,config.ledgerPath);
+ try {assert.equal((await recordedRun(config,runId))?.found,false);} finally {await rm(config.ledgerPath);await rm(outside);}
+});
 test("artifact preview permits only references in the selected task and hashes exact content",async()=>{
  await mkdir(config.artifactRoots[0],{recursive:true});const path=join(config.artifactRoots[0],"proof.md");await writeFile(path,"test evidence\n");
  const options=opts({...task,notes:`[Proof](${path}:12)`});const detail=await getDetail(task.id,options);assert.equal(detail.references.length,1);
@@ -141,6 +193,217 @@ test("Windows root escapes and sensitive backslash segments are rejected",()=>{
  assert.equal(denied("C:\\safe\\secrets\\key.json"),true);
  assert.equal(denied("C:\\safe\\shared\\reference\\private.md"),true);
  assert.equal(denied("C:\\safe\\archives\\proof.md"),false);
+});
+test("task text recognizes only allowed fully qualified Windows drive and UNC previews",()=>{
+ const driveRoot="C:\\Users\\Operator\\Vault";
+ const driveArchive=win32.join(driveRoot,"archives");
+ const driveConfig={...config,vaultRoot:driveRoot,artifactRoots:[driveArchive]};
+ const drive=win32.join(driveArchive,"proof.md");
+ assert.deepEqual(references(driveConfig,`[Proof](${drive})`).map(item=>item.path),[drive]);
+ const uncRoot="\\\\host\\share\\Vault";
+ const uncArchive=win32.join(uncRoot,"archives");
+ const unc=win32.join(uncArchive,"proof.md");
+ assert.deepEqual(references({...driveConfig,vaultRoot:uncRoot,artifactRoots:[uncArchive]},`Evidence: ${unc}`).map(item=>item.path),[unc]);
+ for(const bad of [
+  `${driveArchive}\\..\\outside\\proof.md`,
+  `${uncArchive}\\..\\outside\\proof.md`,
+  win32.join(driveArchive,".ssh","proof.md"),
+  "C:archives\\proof.md","..\\archives\\proof.md","\\archives\\proof.md",
+ ]) assert.deepEqual(references(driveConfig,`Evidence: ${bad}`),[]);
+});
+test("delimited spaces and vault-relative backslashes resolve only inside allowed roots",()=>{
+ const vault="C:\\Users\\Jane Doe\\Projects\\Obsidian-Vault";
+ const archive=win32.join(vault,"claude_workspace","machines","host","archives");
+ const local={...config,vaultRoot:vault,artifactRoots:[archive]};
+ const proof=win32.join(archive,"proof file.md");
+ const relativeProof="claude_workspace\\machines\\host\\archives\\proof file.md";
+ const uncRoot="\\\\host\\share\\Team Files";
+ const uncProof=win32.join(uncRoot,"archives","proof file.md");
+ assert.deepEqual(references(local,`[Proof](${proof})`).map(item=>item.path),[proof]);
+ assert.deepEqual(references(local,`Proof: \`${proof}\``).map(item=>item.path),[proof]);
+ assert.deepEqual(references(local,`<${proof}>`).map(item=>item.path),[proof]);
+ assert.deepEqual(references(local,`[Relative](${relativeProof})`).map(item=>item.path),[proof]);
+ assert.deepEqual(references(local,"Bare claude_workspace\\machines\\host\\archives\\proof.md").map(item=>item.path),[win32.join(archive,"proof.md")]);
+ assert.deepEqual(references({...local,vaultRoot:uncRoot,artifactRoots:[win32.join(uncRoot,"archives")]},`[UNC](${uncProof})`).map(item=>item.path),[uncProof]);
+ const posix=join(config.artifactRoots[0],"proof file.md");
+ assert.deepEqual(references(config,`[POSIX](${posix})`).map(item=>item.path),[posix]);
+ assert.deepEqual(references(config,`Bare ${join(config.artifactRoots[0],"proof.md")}`).map(item=>item.path),[join(config.artifactRoots[0],"proof.md")]);
+ assert.deepEqual(references(local,`bare ${proof}`),[]);
+ for(const bad of [
+  "claude_workspace\\machines\\host\\archives\\..\\outside\\proof.md",
+  "claude_workspace\\machines\\host\\archives\\.ssh\\proof.md",
+  "..\\claude_workspace\\machines\\host\\archives\\proof.md",
+ ]) assert.deepEqual(references(local,`[Bad](${bad})`),[]);
+});
+test("Markdown destinations retain fragments, titles and line suffixes without admitting unsafe paths",()=>{
+ const posix=join(config.artifactRoots[0],"proof.md");
+ const spaced=join(config.artifactRoots[0],"proof file.md");
+ const vault="C:\\Users\\Jane Doe\\Projects\\Obsidian-Vault";
+ const archive=win32.join(vault,"claude_workspace","machines","host","archives");
+ const windows=win32.join(archive,"proof file.md");
+ const local={...config,vaultRoot:vault,artifactRoots:[archive]};
+ for(const text of [
+  `[Proof](${posix}#L12)`, `[Proof](${posix}#L12 "Evidence")`, `[Proof](${posix}?raw)`, `[Proof](${posix} "Evidence")`,
+  `[Proof](${posix}:12-14 "Evidence")`, `[Proof](${posix} (Evidence))`, `[Proof](<${spaced}> "Evidence")`,
+  `[Proof](<${spaced}#L12>)`, `\`${spaced}:12\``, `\`cat ${posix}\``,
+ ]) assert.deepEqual(references(config,text).map(item=>item.path),[text.includes("proof file")?spaced:posix],text);
+ for(const text of [
+  `[Proof](${windows}#L12)`, `[Proof](<${windows}> "Evidence")`,
+  `[Proof](<${windows}:12-14> 'Evidence')`, `\`${windows}:12\``,
+  `[Proof](claude_workspace\\machines\\host\\archives\\proof file.md "Evidence")`,
+ ]) assert.deepEqual(references(local,text).map(item=>item.path),[windows],text);
+ for(const text of [
+  `[Bad](${join(config.artifactRoots[0],"..","outside","proof.md")} "Evidence")`,
+  `[Bad](${join(config.artifactRoots[0],".ssh","proof.md")}#L12)`,
+  `[Bad](<${join(config.artifactRoots[0],"proof file.md")} "missing closer")`,
+ ]) assert.deepEqual(references(config,text),[],text);
+});
+test("rejected destinations never expose a supported filename prefix and literal code keeps hash",()=>{
+ const archive=config.artifactRoots[0];
+ const proof=join(archive,"proof.md"), numbered=join(archive,"review #1.md");
+ for(const suffix of [".bak","/child","x"]) {
+  for(const text of [`[Bad](${proof}${suffix})`,`<${proof}${suffix}>`,`\`${proof}${suffix}\``,`Bare ${proof}${suffix}`])
+   assert.deepEqual(references(config,text),[],text);
+ }
+ for(const text of [`Bare ${proof}:12.bak`])
+  assert.deepEqual(references(config,text),[],text);
+ for(const text of [`Bare ${proof}?raw`,`Bare ${proof}#L12`])
+  assert.deepEqual(references(config,text).map(item=>item.path),[proof],text);
+ const literalHash=join(archive,"proof#1.md");
+ assert.deepEqual(references(config,`Bare ${literalHash}`).map(item=>item.path),[literalHash]);
+ assert.deepEqual(references(config,`Bare ${proof},`).map(item=>item.path),[proof]);
+ for(const text of [`\`${numbered}\``,`<${numbered}>`])
+  assert.deepEqual(references(config,text).map(item=>item.path),[numbered],text);
+ assert.deepEqual(references(config,"",[numbered]).map(item=>item.path),[numbered]);
+ for(const text of [`[Proof](${proof}?raw#L12 "Evidence")`,`[Proof](${proof}#L12)`])
+  assert.deepEqual(references(config,text).map(item=>item.path),[proof],text);
+ assert.deepEqual(references(config,`\`cat ${proof}\``).map(item=>item.path),[proof]);
+ for(const text of [
+  `[Bad](${join(archive,".ssh","proof.md")})`,
+  `[Bad](<${join(archive,"..","outside","proof.md")}>)`,
+  `[Bad](<${join(archive,"proof file.md")} "missing closer")`,
+ ]) assert.deepEqual(references(config,text),[],text);
+});
+test("URL schemes never turn their slashes into local file references",()=>{
+ const local={...config,vaultRoot:"/vault",artifactRoots:["/vault/archives"]};
+ const proof="/vault/archives/proof.md";
+ assert.deepEqual(references(local,`https://${proof.slice(1)}`),[]);
+ assert.deepEqual(references(local,`http://${proof.slice(1)}`),[]);
+ if(process.platform!=="win32") assert.deepEqual(references(local,`Bare ${proof}`).map(item=>item.path),[proof]);
+ const nativeVault=resolve(root,"native-vault"),nativeProof=join(nativeVault,"archives","proof.md");
+ assert.deepEqual(references({...config,vaultRoot:nativeVault,artifactRoots:[join(nativeVault,"archives")]},`Bare ${nativeProof}`).map(item=>item.path),[nativeProof]);
+ const windows={...config,vaultRoot:"C:\\Vault",artifactRoots:["C:\\Vault\\archives"]};
+ assert.deepEqual(references(windows,"C:\\Vault\\archives\\proof.md").map(item=>item.path),["C:\\Vault\\archives\\proof.md"]);
+});
+test("finite reference grammar preserves full literal tokens and bounded prose fallback",()=>{
+ const archive=config.artifactRoots[0],proof=join(archive,"proof.md");
+ const fullHash=join(archive,"proof.md#1.md"),spacedHash=join(archive,"review #1.md");
+ const cases:[string,string[]][]=[
+  [`<${proof}#L12>`,[proof]], [`Bare ${proof}#L12`,[proof]],
+  [`Bare ${fullHash}`,[fullHash]], [`<${fullHash}>`,[fullHash]],
+  [`\`${spacedHash}\``,[spacedHash]], [`\`${proof} (review notes)\``,[proof]],
+  [`\`cat ${proof}\``,[proof]], [`Evidence: ${proof}:`,[proof]],
+  [`[Proof](${proof}?raw#L12 "Evidence")`,[proof]],
+  [`Bare ${proof}.bak`,[]], [`Bare ${proof}/child`,[]],
+  [`\`${proof}.bak (review notes)\``,[]],
+  [`[Bad](${proof}.bak)`,[]], [`<${proof}.bak>`,[]],
+  [`<${join(archive,".ssh","proof.md")}>`,[]],
+ ];
+ for(const [text,expected] of cases) assert.deepEqual(references(config,text).map(item=>item.path),expected,text);
+});
+test("native, drive and UNC reference grammar matrix keeps exact file identity",()=>{
+ const nativeVault=resolve(root,"matrix-vault");
+ const roots=[
+  {name:"native",vault:nativeVault,join},
+  {name:"drive",vault:"C:\\Vault",join:win32.join},
+  {name:"unc",vault:"\\\\host\\share\\Vault",join:win32.join},
+ ];
+ for(const {name,vault,join:joinPath} of roots){
+  const archive=joinPath(vault,"archives"),proof=joinPath(archive,"proof.md");
+  const hashName=joinPath(archive,"proof.md#1.md"),spaced=joinPath(archive,"review #1.md");
+  const posixLiteral=name==="native" && process.platform!=="win32";
+  const local={...config,vaultRoot:vault,artifactRoots:[archive]};
+  const cases:[string,string[]][]=[
+   [`Bare ${proof}`,[proof]], [`Bare ${proof}:12`,[proof]],
+   [`Bare ${proof}?raw`,[proof]], [`Bare ${proof}#L12`,[proof]],
+   [`Bare ${hashName}`,[hashName]], [`Bare ${hashName}#L12`,[hashName]],
+   [`Bare ${proof}?download=copy.md`,[posixLiteral ? `${proof}?download=copy.md` : proof]],
+   [`Bare ${hashName}?download=copy.md`,[posixLiteral ? `${hashName}?download=copy.md` : hashName]],
+   [`Bare ${proof}?copy.md#L12`,[posixLiteral ? `${proof}?copy.md` : proof]],
+   [`Bare ${proof}?copy.md?raw#L12`,[posixLiteral ? `${proof}?copy.md` : proof]],
+   [`Bare ${proof}?raw#L12`,[proof]],
+   [`\`${spaced}\``,[spaced]], [`\`${hashName}\``,[hashName]],
+   [`\`${proof}#L12\``,[proof]], [`\`${hashName}#L12\``,[hashName]],
+   [`\`${proof}:12\``,[proof]],
+   [`\`${proof}?copy.md\``,[posixLiteral ? `${proof}?copy.md` : proof]],
+   [`\`${proof}?copy.md#L12\``,[posixLiteral ? `${proof}?copy.md` : proof]],
+   [`<${hashName}>`,[hashName]], [`<${hashName}#L12>`,[hashName]],
+   [`<${proof}#L12>`,[proof]],
+   [`<${proof}?download=copy.md>`,[posixLiteral ? `${proof}?download=copy.md` : proof]],
+   [`<${proof}?copy.md#L12>`,[posixLiteral ? `${proof}?copy.md` : proof]],
+   [`<${proof}?copy.md?raw#L12>`,[posixLiteral ? `${proof}?copy.md` : proof]],
+   [`<${proof}?raw#L12>`,[proof]],
+   [`[Proof](<${proof}#L12> "Evidence")`,[proof]],
+   [`[Proof](${proof}?raw#L12 "Evidence")`,[proof]],
+   [`[Proof](${proof}?download=copy.md)`,[proof]],
+   [`\`cat ${proof}\``,[proof]], [`\`${proof} (review notes)\``,[proof]],
+   [`\`review ${proof}\``,[proof]], [`\`${proof}: review notes\``,[proof]],
+   [`Evidence: ${proof}:`,[proof]], [`Evidence: ${proof},`,[proof]],
+   [`<${proof}>:`,[proof]],
+   [`\`${proof}:\``,[]], [`<${proof}:>`,[]], [`[Bad](${proof}:)`,[]],
+   [`Bare ${proof}.bak`,[]], [`Bare ${proof}/child`,[]],
+   [`Bare ${proof}x`,[]], [`[Bad](${proof}.bak)`,[]],
+   [`\`${proof}.bak (review notes)\``,[]],
+   [`<${joinPath(archive,".ssh","proof.md")}>`,[]],
+   [`<${joinPath(vault,"outside","proof.md")}>`,[]],
+  ];
+  for(const [text,expected] of cases)
+   assert.deepEqual(references(local,text).map(item=>item.path),expected,`${name}: ${text}`);
+ }
+});
+test("a trailing fragment follows the complete hash-bearing filename",()=>{
+ const archive=config.artifactRoots[0],exact=join(archive,"proof.md#1.md");
+ for(const text of [`Bare ${exact}#L12`,`<${exact}#L12>`])
+  assert.deepEqual(references(config,text).map(item=>item.path),[exact],text);
+});
+test("Windows bare query values ending in md do not become filenames",()=>{
+ const vault="C:\\Vault",proof="C:\\Vault\\archives\\proof.md";
+ const local={...config,vaultRoot:vault,artifactRoots:["C:\\Vault\\archives"]};
+ assert.deepEqual(references(local,`Bare ${proof}?download=copy.md`).map(item=>item.path),[proof]);
+});
+test("punctuation inside code and angle literal paths is not prose punctuation",()=>{
+ const proof=join(config.artifactRoots[0],"proof.md");
+ for(const text of [`\`${proof}:\``,`<${proof}:>`])
+  assert.deepEqual(references(config,text),[],text);
+});
+test("code spans preserve complete literal names and recognize a trailing fragment",()=>{
+ const archive=config.artifactRoots[0],proof=join(archive,"proof.md"),hashName=join(archive,"proof.md#1.md");
+ assert.deepEqual(references(config,`\`${proof}#L12\``).map(item=>item.path),[proof]);
+ assert.deepEqual(references(config,`\`${hashName}#L12\``).map(item=>item.path),[hashName]);
+});
+test("POSIX bare token keeps a complete literal question-mark filename",{skip:process.platform==="win32"},()=>{
+ const exact=join(config.artifactRoots[0],"proof.md?copy.md");
+ assert.deepEqual(references(config,`Bare ${exact}`).map(item=>item.path),[exact]);
+});
+test("POSIX angle token keeps a complete literal question-mark filename",{skip:process.platform==="win32"},()=>{
+ const exact=join(config.artifactRoots[0],"proof.md?copy.md");
+ assert.deepEqual(references(config,`<${exact}>`).map(item=>item.path),[exact]);
+});
+test("native Windows task reference reaches safe preview",{skip:process.platform!=="win32"},async()=>{
+ const nativeRoot=join(root,"native Windows home"),nativeArchive=join(nativeRoot,"claude_workspace","machines","host","archives");
+ const proof=join(nativeArchive,"proof file.md");
+ await mkdir(nativeArchive,{recursive:true});await writeFile(proof,"native Windows evidence\n");
+ const nativeConfig={...config,vaultRoot:nativeRoot,artifactRoots:[nativeArchive]};
+ let nativeTask={...task,notes:`[Proof](${proof})`};
+ const options={config:nativeConfig,run:async(args:string[])=>args[0]==="where"?{database_path:"C:\\machine\\beads.db"}:[nativeTask]};
+ try {
+  const detail=await getDetail(task.id,options);assert.equal(detail.references.length,1);
+  const preview=await getArtifact(task.id,detail.references[0].id,options);
+  assert.equal(preview.available,true);assert.equal(preview.text,"native Windows evidence\n");
+  nativeTask={...task,notes:"[Relative](claude_workspace\\machines\\host\\archives\\proof file.md)"};
+  const relativeDetail=await getDetail(task.id,options);assert.equal(relativeDetail.references[0]?.path,proof);
+  assert.equal((await getArtifact(task.id,relativeDetail.references[0].id,options)).available,true);
+ } finally {await rm(nativeRoot,{recursive:true,force:true});}
 });
 test("exact closeout receipt binds required roles, bytes, run, task and revision",async()=>{
  const fixtureRoot=join(root,"bound-evidence"), artifactRoot=join(fixtureRoot,"archives");
@@ -162,8 +425,23 @@ test("exact closeout receipt binds required roles, bytes, run, task and revision
   const receipt={version:1,status:"bound",task_id:task.id,harness_run_id:runId,task_class:"feature",harness_check_status:"ok",source_revision:before.source.revision,profile_sha256:hash(profile),repo:"/work/repo",source_files:[],required};
   await writeLedger([receipt]);
   const ready=await read();assert.equal(ready.readiness.state,"ready");assert.equal(ready.requiredEvidence.length,2);
+  const thirty=Array.from({length:30},(_,i)=>({path:join(artifactRoot,`source-${i}.ts`),sha256:hash(`source-${i}`)}));
+  await writeLedger([{...receipt,source_files:thirty}]);assert.equal((await read()).readiness.state,"ready");
+  await writeLedger([{...receipt,source_files:[...thirty,{path:join(artifactRoot,"source-30.ts"),sha256:hash("source-30")}] }]);assert.equal((await read()).readiness.state,"ambiguous");
+  await writeLedger([receipt]);
   assert.ok(ready.requiredEvidence.every(item=>item.status==="present" && item.referenceId));
   assert.deepEqual(new Set(ready.references.map(item=>item.path)),new Set([artifactPath,reviewPath]));
+  for (const malformed of [
+   {...receipt,source_files:undefined},
+   {...receipt,source_files:"not a list"},
+   {...receipt,source_files:[{path:artifactPath,sha256:"bad"}]},
+   {...receipt,source_files:[{path:"x".repeat(4097),sha256:hash("source")}]},
+   {...receipt,task_id:"x".repeat(201)},
+   {...receipt,required:[{...required[0],path:"x".repeat(4097)},required[1]]},
+  ]) {
+   await writeLedger([malformed]);
+   const detail=await read();assert.equal(detail.available,true);assert.equal(detail.readiness.state,"ambiguous");
+  }
   const artifactOnlyProfile="artifact_template: artifact.md\nreview_template: none\n";
   await writeFile(join(profileDir,"feature.yaml"),artifactOnlyProfile);
   await writeLedger([{...receipt,profile_sha256:hash(artifactOnlyProfile),required:[required[0]]}]);

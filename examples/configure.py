@@ -12,8 +12,10 @@ config_path = home / ".paseo-tasks/config.json"
 if config_path.exists():
     print("Existing Tasks & Handoffs configuration preserved.")
     raise SystemExit(0)
-paths = [str(home / "go/bin"), str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-env = dict(os.environ, PATH=os.pathsep.join(paths + [os.environ.get("PATH", "")]))
+paths = [] if os.name == "nt" else [str(home / "go/bin"), str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+inherited_path = next((value for key, value in os.environ.items() if key.upper() == "PATH"), "")
+env = {key: value for key, value in os.environ.items() if not key.startswith(("BEADS_", "BD_")) and key.upper() != "PATH"}
+env.update(PATH=os.pathsep.join(part for part in [*paths, inherited_path] if part), GIT_OPTIONAL_LOCKS="0")
 try:
     result = subprocess.run([str(wrapper), "where", "--json", "--readonly", "--no-auto-import", "--no-auto-flush"], env=env, capture_output=True, text=True, timeout=15, check=True)
     where = json.loads(result.stdout)
