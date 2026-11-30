@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { hostname, homedir } from "node:os";
-import { delimiter, isAbsolute, join, win32 } from "node:path";
+import { isAbsolute, join, posix, win32 } from "node:path";
 import { z } from "zod";
 import type { Config } from "./config";
 import { taskId, rowSchema, type TaskRow, type TaskDetail } from "../shared/tasks";
@@ -13,7 +13,7 @@ export function runnerEnvironment(config: Config, inherited: NodeJS.ProcessEnv =
   const env = Object.fromEntries(Object.entries(inherited).filter(([key]) => !key.startsWith("BEADS_") && !key.startsWith("BD_") && key.toUpperCase() !== "PATH"));
   const existingPath = Object.entries(inherited).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
   const defaults = platform === "win32" ? [] : [join(homedir(), "go/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
-  return { ...env, PATH: [...config.pathDirectories, ...defaults, existingPath].filter(Boolean).join(platform === "win32" ? ";" : delimiter), GIT_OPTIONAL_LOCKS: "0" };
+  return { ...env, PATH: [...config.pathDirectories, ...defaults, existingPath].filter(Boolean).join(platform === "win32" ? win32.delimiter : posix.delimiter), GIT_OPTIONAL_LOCKS: "0" };
 }
 export function runner(config: Config): Runner {
   return async args => {
