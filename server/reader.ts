@@ -2,16 +2,22 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { hostname, homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, posix, win32 } from "node:path";
 import { z } from "zod";
 import type { Config } from "./config";
 import { taskId, rowSchema, type TaskRow, type TaskDetail } from "../shared/tasks";
 const exec = promisify(execFile);
 export const guards = ["--json", "--readonly", "--no-auto-import", "--no-auto-flush"];
 export type Runner = (args: string[]) => Promise<unknown>;
+export function runnerEnvironment(config: Config, inherited: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(inherited).filter(([key]) => !key.startsWith("BEADS_") && !key.startsWith("BD_") && key.toUpperCase() !== "PATH"));
+  const existingPath = Object.entries(inherited).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+  const defaults = platform === "win32" ? [] : [join(homedir(), "go/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+  return { ...env, PATH: [...config.pathDirectories, ...defaults, existingPath].filter(Boolean).join(platform === "win32" ? win32.delimiter : posix.delimiter), GIT_OPTIONAL_LOCKS: "0" };
+}
 export function runner(config: Config): Runner {
   return async args => {
-    const { stdout } = await exec(config.wrapper, [...args, ...guards], { timeout: 15000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", env: { ...process.env, PATH: [...config.pathDirectories, join(homedir(), "go/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", process.env.PATH ?? ""].join(":"), GIT_OPTIONAL_LOCKS: "0" } });
+    const { stdout } = await exec(config.wrapper, [...args, ...guards], { timeout: 15000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", env: runnerEnvironment(config) });
     return JSON.parse(stdout);
   };
 }
@@ -46,6 +52,6 @@ export async function authority(run: Runner): Promise<string> {
   const where = await run(["where"]);
   const parsed = z.object({ database_path: z.string().optional(), path: z.string().optional(), beads_dir: z.string().optional() }).passthrough().parse(where);
   const path = parsed.database_path ?? parsed.path ?? parsed.beads_dir;
-  if (!path || !path.startsWith("/")) throw new Error("Beads authority path is unavailable.");
+  if (!path || path.length > 4096 || !(isAbsolute(path) || win32.isAbsolute(path))) throw new Error("Beads authority path is unavailable.");
   return path;
 }
